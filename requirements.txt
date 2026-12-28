@@ -18,3 +18,5 @@ opencv-python-headless>=4.10.0
 scikit-image>=0.24.0
 scipy>=1.13.0
 tqdm>=4.66.0
+psycopg[binary]>=3.2.0
+pgvector>=0.3.6

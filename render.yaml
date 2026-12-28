@@ -19,6 +19,12 @@ services:
         value: insightface
       - key: MATCH_SIMILARITY_THRESHOLD
         value: "0.45"
+      - key: MAX_BATCH_CONCURRENCY
+        value: "1"
+      - key: INDEX_STORE_TYPE
+        value: supabase
+      - key: DATABASE_URL
+        sync: false
       - key: ENVIRONMENT
         value: production
       - key: PORT

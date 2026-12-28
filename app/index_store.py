@@ -74,6 +74,39 @@ class IndexStore(ABC):
         """Fetch metadata for a single indexed image."""
         pass
 
+    @abstractmethod
+    def create_job(self, job_data: Dict[str, Any]) -> None:
+        """Persist a new batch job."""
+        pass
+
+    @abstractmethod
+    def update_job(self, job_data: Dict[str, Any]) -> None:
+        """Update an existing batch job."""
+        pass
+
+    @abstractmethod
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch a batch job by ID."""
+        pass
+
+    @abstractmethod
+    def record_telemetry(
+        self,
+        stage: str,
+        rss_mb: float,
+        peak_rss_mb: float,
+        object_key: Optional[str] = None,
+        job_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Persist a memory telemetry checkpoint."""
+        pass
+
+    @abstractmethod
+    def get_recent_telemetry(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return most recent telemetry checkpoints."""
+        pass
+
 
 class SQLiteIndexStore(IndexStore):
     """SQLite implementation of IndexStore."""
@@ -129,6 +162,30 @@ class SQLiteIndexStore(IndexStore):
                 CREATE INDEX IF NOT EXISTS idx_face_collection ON face_embeddings(collection_scope);
                 CREATE INDEX IF NOT EXISTS idx_face_image_key ON face_embeddings(image_key);
                 CREATE INDEX IF NOT EXISTS idx_img_collection ON indexed_images(collection_scope);
+
+                CREATE TABLE IF NOT EXISTS batch_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    collection_scope TEXT NOT NULL DEFAULT 'default',
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    processed_items INTEGER NOT NULL DEFAULT 0,
+                    successful_items INTEGER NOT NULL DEFAULT 0,
+                    failed_items INTEGER NOT NULL DEFAULT 0,
+                    errors TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS memory_telemetry (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stage TEXT NOT NULL,
+                    rss_mb REAL NOT NULL,
+                    peak_rss_mb REAL NOT NULL,
+                    object_key TEXT,
+                    job_id TEXT,
+                    details TEXT NOT NULL DEFAULT '{}',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
                 """
             )
 
@@ -296,6 +353,356 @@ class SQLiteIndexStore(IndexStore):
                 return None
             return dict(row)
 
+    def create_job(self, job_data: Dict[str, Any]) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    job_id, status, collection_scope, total_items,
+                    processed_items, successful_items, failed_items,
+                    errors, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_data["job_id"],
+                    job_data["status"],
+                    job_data["collection_scope"],
+                    job_data["total_items"],
+                    job_data["processed_items"],
+                    job_data["successful_items"],
+                    job_data["failed_items"],
+                    json.dumps(job_data.get("errors", [])),
+                    job_data["created_at"],
+                    job_data["updated_at"],
+                ),
+            )
+
+    def update_job(self, job_data: Dict[str, Any]) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE batch_jobs SET
+                    status = ?,
+                    total_items = ?,
+                    processed_items = ?,
+                    successful_items = ?,
+                    failed_items = ?,
+                    errors = ?,
+                    updated_at = ?
+                WHERE job_id = ?
+                """,
+                (
+                    job_data["status"],
+                    job_data["total_items"],
+                    job_data["processed_items"],
+                    job_data["successful_items"],
+                    job_data["failed_items"],
+                    json.dumps(job_data.get("errors", [])),
+                    job_data["updated_at"],
+                    job_data["job_id"],
+                ),
+            )
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["errors"] = json.loads(d["errors"]) if d.get("errors") else []
+            return d
+
+    def record_telemetry(
+        self,
+        stage: str,
+        rss_mb: float,
+        peak_rss_mb: float,
+        object_key: Optional[str] = None,
+        job_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_telemetry (stage, rss_mb, peak_rss_mb, object_key, job_id, details)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (stage, rss_mb, peak_rss_mb, object_key, job_id, json.dumps(details or {})),
+            )
+
+    def get_recent_telemetry(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, stage, rss_mb, peak_rss_mb, object_key, job_id, details, created_at "
+                "FROM memory_telemetry ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["details"] = json.loads(d["details"]) if d.get("details") else {}
+                out.append(d)
+            return out
+
+
+class PgVectorIndexStore(IndexStore):
+    """Supabase PostgreSQL + pgvector implementation of IndexStore."""
+
+    def __init__(self, database_url: str):
+        self.database_url = database_url
+
+    def _get_connection(self):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        return psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=10)
+
+    @staticmethod
+    def _vec_literal(vec: np.ndarray) -> str:
+        arr = vec.astype(np.float32)
+        norm = np.linalg.norm(arr)
+        if norm > 1e-6:
+            arr = arr / norm
+        return "[" + ",".join(f"{x:.6f}" for x in arr.tolist()) + "]"
+
+    def initialize(self) -> None:
+        """Verify database connectivity (schema managed via scripts/supabase_schema.sql)."""
+        with self._get_connection() as conn:
+            conn.execute("SELECT 1")
+
+    def should_index(self, image_key: str, etag: Optional[str], force_reindex: bool = False) -> bool:
+        if force_reindex:
+            return True
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT etag, status FROM indexed_images WHERE image_key = %s",
+                (image_key,),
+            ).fetchone()
+            if not row or row["status"] == "failed":
+                return True
+            if etag and row["etag"] == etag and row["status"] in ("indexed", "no_faces"):
+                return False
+            if not etag and row["status"] in ("indexed", "no_faces"):
+                return False
+            return True
+
+    def record_indexed_image(
+        self,
+        image_key: str,
+        collection_scope: str,
+        etag: Optional[str],
+        size_bytes: int,
+        status: str,
+        faces: List[FaceDetectionResult],
+        model_version: str,
+    ) -> None:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO indexed_images (image_key, collection_scope, etag, size_bytes, status, face_count, error_message, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, NULL, NOW())
+                    ON CONFLICT (image_key) DO UPDATE SET
+                        collection_scope = EXCLUDED.collection_scope,
+                        etag = EXCLUDED.etag,
+                        size_bytes = EXCLUDED.size_bytes,
+                        status = EXCLUDED.status,
+                        face_count = EXCLUDED.face_count,
+                        error_message = NULL,
+                        updated_at = NOW()
+                    """,
+                    (image_key, collection_scope, etag, size_bytes, status, len(faces)),
+                )
+                cur.execute("DELETE FROM face_embeddings WHERE image_key = %s", (image_key,))
+                for f in faces:
+                    vec_str = self._vec_literal(f.embedding)
+                    box_json = json.dumps(f.bounding_box) if f.bounding_box else None
+                    cur.execute(
+                        """
+                        INSERT INTO face_embeddings (image_key, collection_scope, face_index, embedding, model_version, bounding_box, confidence)
+                        VALUES (%s, %s, %s, %s::vector, %s, %s::jsonb, %s)
+                        """,
+                        (image_key, collection_scope, f.face_index, vec_str, model_version, box_json, f.confidence),
+                    )
+            conn.commit()
+
+    def record_failed_image(
+        self,
+        image_key: str,
+        collection_scope: str,
+        error_message: str,
+    ) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO indexed_images (image_key, collection_scope, status, face_count, error_message, updated_at)
+                VALUES (%s, %s, 'failed', 0, %s, NOW())
+                ON CONFLICT (image_key) DO UPDATE SET
+                    status = 'failed',
+                    error_message = EXCLUDED.error_message,
+                    updated_at = NOW()
+                """,
+                (image_key, collection_scope, error_message),
+            )
+            conn.commit()
+
+    def search_similar_faces(
+        self,
+        query_embedding: np.ndarray,
+        collection_scope: Optional[str] = None,
+        threshold: float = 0.60,
+        top_k: int = 50,
+    ) -> List[Dict[str, Any]]:
+        vec_str = self._vec_literal(query_embedding)
+        scope_filter = ""
+        params: List[Any] = [vec_str, vec_str, threshold]
+        if collection_scope and collection_scope != "*":
+            scope_filter = "AND collection_scope = %s"
+            params.append(collection_scope)
+        params.extend([vec_str, top_k])
+
+        sql = f"""
+            SELECT
+                image_key,
+                face_index,
+                bounding_box,
+                (1 - (embedding <=> %s::vector)) AS similarity
+            FROM face_embeddings
+            WHERE (1 - (embedding <=> %s::vector)) >= %s
+            {scope_filter}
+            ORDER BY embedding <=> %s::vector ASC
+            LIMIT %s
+        """
+        with self._get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+
+        matches: List[Dict[str, Any]] = []
+        for r in rows:
+            sim = float(r["similarity"])
+            matches.append({
+                "image_key": r["image_key"],
+                "face_index": r["face_index"],
+                "similarity": round(sim, 4),
+                "distance": round(max(0.0, 1.0 - sim), 4),
+                "bounding_box": r["bounding_box"],
+            })
+        return matches
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self._get_connection() as conn:
+            img_row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "COALESCE(SUM(CASE WHEN status='indexed' THEN 1 ELSE 0 END), 0) AS indexed, "
+                "COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed "
+                "FROM indexed_images"
+            ).fetchone()
+            face_row = conn.execute("SELECT COUNT(*) AS total FROM face_embeddings").fetchone()
+            return {
+                "total_images": img_row["total"] or 0,
+                "indexed_images": img_row["indexed"] or 0,
+                "failed_images": img_row["failed"] or 0,
+                "total_faces": face_row["total"] or 0,
+            }
+
+    def get_indexed_image(self, image_key: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM indexed_images WHERE image_key = %s", (image_key,)).fetchone()
+            return dict(row) if row else None
+
+    def create_job(self, job_data: Dict[str, Any]) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    job_id, status, collection_scope, total_items,
+                    processed_items, successful_items, failed_items,
+                    errors, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                """,
+                (
+                    job_data["job_id"],
+                    job_data["status"],
+                    job_data["collection_scope"],
+                    job_data["total_items"],
+                    job_data["processed_items"],
+                    job_data["successful_items"],
+                    job_data["failed_items"],
+                    json.dumps(job_data.get("errors", [])),
+                    job_data["created_at"],
+                    job_data["updated_at"],
+                ),
+            )
+            conn.commit()
+
+    def update_job(self, job_data: Dict[str, Any]) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE batch_jobs SET
+                    status = %s,
+                    total_items = %s,
+                    processed_items = %s,
+                    successful_items = %s,
+                    failed_items = %s,
+                    errors = %s::jsonb,
+                    updated_at = %s
+                WHERE job_id = %s
+                """,
+                (
+                    job_data["status"],
+                    job_data["total_items"],
+                    job_data["processed_items"],
+                    job_data["successful_items"],
+                    job_data["failed_items"],
+                    json.dumps(job_data.get("errors", [])),
+                    job_data["updated_at"],
+                    job_data["job_id"],
+                ),
+            )
+            conn.commit()
+
+    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM batch_jobs WHERE job_id = %s", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def record_telemetry(
+        self,
+        stage: str,
+        rss_mb: float,
+        peak_rss_mb: float,
+        object_key: Optional[str] = None,
+        job_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_telemetry (stage, rss_mb, peak_rss_mb, object_key, job_id, details)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                """,
+                (stage, rss_mb, peak_rss_mb, object_key, job_id, json.dumps(details or {})),
+            )
+            conn.commit()
+
+    def get_recent_telemetry(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, stage, rss_mb, peak_rss_mb, object_key, job_id, details, created_at "
+                "FROM memory_telemetry ORDER BY id DESC LIMIT %s",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+
+def get_index_store() -> IndexStore:
+    """Return PgVectorIndexStore when configured with DATABASE_URL, else SQLiteIndexStore."""
+    mode = (settings.index_store_type or "auto").lower().strip()
+    if mode in ("supabase", "postgres", "pgvector") or (mode == "auto" and settings.database_url):
+        if settings.database_url:
+            return PgVectorIndexStore(database_url=settings.database_url)
+    return SQLiteIndexStore()
+
 
 # Global index store instance
-index_store = SQLiteIndexStore()
+index_store: IndexStore = get_index_store()

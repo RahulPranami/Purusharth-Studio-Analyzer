@@ -37,7 +37,9 @@ class Settings(BaseSettings):
     r2_endpoint_url: Optional[str] = Field(default=None, alias="R2_ENDPOINT_URL")
     r2_region_name: str = Field(default="auto", alias="R2_REGION_NAME")
 
-    # Local SQLite Index Store
+    # Index Store (Supabase pgvector or local SQLite)
+    index_store_type: str = Field(default="auto", alias="INDEX_STORE_TYPE")
+    database_url: Optional[str] = Field(default=None, alias="DATABASE_URL")
     sqlite_db_path: str = Field(default="data/index.db", alias="SQLITE_DB_PATH")
 
     # Face Engine Configuration

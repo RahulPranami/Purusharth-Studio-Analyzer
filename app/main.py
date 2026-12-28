@@ -35,6 +35,7 @@ from app.image_utils import (
 )
 from app.index_store import index_store
 from app.matcher import NoFaceDetectedError, face_matcher
+from app.telemetry import get_memory_mb, record_telemetry
 from app.r2_client import (
     R2ClientError,
     R2ConfigurationError,
@@ -73,14 +74,17 @@ async def lifespan(app: FastAPI):
     """Lifespan event handler for initialization and graceful teardown."""
     logger.info("Initializing purusharth-selfie-api...")
     index_store.initialize()
-    logger.info("Local SQLite index store initialized.")
+    logger.info("Index store initialized.")
+    record_telemetry(index_store, "startup_before_model")
     try:
         engine = get_face_engine()
         if hasattr(engine, "_get_app"):
             engine._get_app()
             logger.info("Face engine warmed up successfully.")
+        record_telemetry(index_store, "startup_after_model", details={"model": engine.model_version})
     except Exception as ex:
         logger.warning("Could not warm up face engine during startup: %s", ex)
+        record_telemetry(index_store, "startup_model_error", details={"error": str(ex)[:200]})
     yield
     logger.info("Shutting down purusharth-selfie-api...")
 
@@ -144,6 +148,15 @@ async def health_check():
         total_faces_count=stats.get("total_faces", 0),
         environment=settings.environment,
     )
+
+
+@app.get("/telemetry", tags=["System"])
+async def get_memory_telemetry(limit: int = Query(default=50, ge=1, le=200)):
+    """Return current process RAM and recent persistent memory checkpoints."""
+    return {
+        "current_memory": get_memory_mb(),
+        "recent_events": index_store.get_recent_telemetry(limit=limit),
+    }
 
 
 @app.get("/r2/objects", response_model=R2ObjectsResponse, tags=["Cloudflare R2"])
@@ -218,6 +231,7 @@ def process_single_r2_object(
         )
 
     # 3. Stream object safely from R2
+    record_telemetry(index_store, "index_object_start", object_key=safe_key, details={"size_bytes": size_bytes})
     image_bytes = r2_client.download_object_bytes(safe_key)
 
     # 4. Validate and decode image
@@ -243,6 +257,7 @@ def process_single_r2_object(
     del pil_img
     import gc
     gc.collect()
+    record_telemetry(index_store, "index_object_done", object_key=safe_key, details={"faces": len(faces)})
 
     return IndexObjectResponse(
         object_key=safe_key,
@@ -337,6 +352,16 @@ async def run_batch_indexing_job(job_id: str, payload: BatchIndexRequest):
         job.errors.append(JobErrorDetail(object_key="*", error=str(ex)))
     finally:
         job.updated_at = datetime.utcnow()
+        try:
+            index_store.update_job(job.model_dump(mode="json"))
+        except Exception as db_err:
+            logger.warning("Failed to persist job %s update: %s", job_id, db_err)
+        record_telemetry(
+            index_store,
+            f"batch_job_{job.status}",
+            job_id=job_id,
+            details={"processed": job.processed_items, "failed": job.failed_items},
+        )
 
 
 @app.post("/index/r2-batch", response_model=BatchJobStatus, tags=["Indexing"])
@@ -368,6 +393,10 @@ async def trigger_batch_indexing(
         updated_at=datetime.utcnow(),
     )
     jobs_db[job_id] = job
+    try:
+        index_store.create_job(job.model_dump(mode="json"))
+    except Exception as db_err:
+        logger.warning("Failed to persist initial job %s: %s", job_id, db_err)
 
     background_tasks.add_task(run_batch_indexing_job, job_id, payload)
     return job
@@ -378,9 +407,12 @@ async def get_job_status(job_id: str):
     """
     Check the status and progress of an asynchronous batch indexing job.
     """
-    if job_id not in jobs_db:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
-    return jobs_db[job_id]
+    if job_id in jobs_db:
+        return jobs_db[job_id]
+    persisted = index_store.get_job(job_id)
+    if persisted:
+        return BatchJobStatus(**persisted)
+    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
 
 
 @app.post("/selfie/analyze", response_model=SelfieAnalysisResponse, tags=["Selfie"])

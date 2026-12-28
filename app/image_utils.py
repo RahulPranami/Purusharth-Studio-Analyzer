@@ -81,15 +81,7 @@ def validate_and_decode_image(
                 f"Unsupported image format '{image_format}'. Allowed formats: {sorted(list(ALLOWED_FORMATS))}"
             )
 
-        # Handle EXIF rotation if present
-        try:
-            img = ImageOps.exif_transpose(img)
-        except Exception:
-            pass  # Fall back to raw orientation if EXIF transpose fails
-
-        # Force decode image into memory to detect corrupt data
-        img.load()
-
+        # Check header dimensions before full pixel decode
         width, height = img.size
         if width < min_dimension or height < min_dimension:
             raise ImageValidationError(
@@ -100,6 +92,26 @@ def validate_and_decode_image(
             raise ImageValidationError(
                 f"Image dimension ({width}x{height}) exceeds maximum allowed ({max_dimension}x{max_dimension})."
             )
+
+        # Use JPEG draft mode when larger than 1280px to cut peak decode RAM on free tiers
+        max_proc_dim = 1280
+        if image_format in ("JPEG", "JPG") and max(width, height) > max_proc_dim:
+            try:
+                img.draft("RGB", (max_proc_dim, max_proc_dim))
+            except Exception:
+                pass
+
+        # Handle EXIF rotation if present
+        try:
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass  # Fall back to raw orientation if EXIF transpose fails
+
+        # Force decode image into memory to detect corrupt data
+        img.load()
+
+        if max(img.size) > max_proc_dim:
+            img.thumbnail((max_proc_dim, max_proc_dim), Image.Resampling.BILINEAR)
 
         # Convert to standard RGB color space
         if img.mode != "RGB":
