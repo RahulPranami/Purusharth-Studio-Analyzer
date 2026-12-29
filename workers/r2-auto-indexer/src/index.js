@@ -24,7 +24,6 @@ export default {
           prefix: env.DEFAULT_PREFIX || "",
           collection_scope: env.DEFAULT_SCOPE || "default",
           force_reindex: false,
-          max_items: 25,
         }),
       }).catch((err) => console.error("Scheduled batch trigger failed:", err))
     );
