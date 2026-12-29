@@ -1,0 +1,12 @@
+name = "r2-auto-indexer"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+ANALYZER_API_URL = "https://purusharth-studio-analyzer.onrender.com"
+DEFAULT_PREFIX = ""
+DEFAULT_SCOPE = "default"
+
+# Cloudflare Workers Free Tier allows up to 5 Cron Triggers at $0/month
+[triggers]
+crons = ["*/10 * * * *"]
